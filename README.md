@@ -131,6 +131,34 @@ Interesting details:
 
 </details>
 
+## A bug in FAST's `fit()`
+
+FAST lets you fit your own vocabulary with `fit()`. If you do that on a small dataset, new data that lands slightly outside the training range can decode as garbage, **with no error or warning**.
+
+Here's the whole repro ([`scripts/repro_fit_bug.py`](scripts/repro_fit_bug.py)): fit on chunks with values in [−1, 1], then encode one chunk at 1.05.
+
+```
+$ python -m scripts.repro_fit_bug
+value 1.0   official fit  max error     0.00   (no warning)
+value 1.0   fixed fit     max error     0.00   (no warning)
+value 1.05  official fit  max error   924.74   (no warning)
+value 1.05  fixed fit     max error     0.00   (no warning)
+```
+
+**Why it happens.** FAST stores each rounded coefficient as one text character, then runs byte-level BPE on the string. Characters with codes of 128 or above become two UTF-8 bytes, but `fit()` only puts bytes it saw during training into the vocabulary. When a new coefficient needs a byte the vocabulary doesn't have, the tokenizer silently drops it. The leftover half-character decodes as `U+FFFD` (65,533), which becomes a coefficient of about 6,500 and an error of about 925.
+
+**How often.** On my real data it corrupted up to 6 of 160 held-out chunks, depending on the setting. That's how I found it: a few errors of about 900 where normal ones are about 0.01. The released FAST+ tokenizer isn't affected, because its vocabulary already contains all 256 bytes.
+
+**The fix** is one change in [`src/codecs.py`](src/codecs.py): start BPE training from the full 256-byte alphabet (`ByteLevel.alphabet()`) instead of only the characters seen in training. All my local tokenizers use the fixed version, and a test checks it. I saw my first test-set numbers before I found this bug. Fixing it didn't change which settings were chosen, and the old outputs are in [`results/first_run_bug/`](results/first_run_bug/).
+
+## Limitations
+
+- **Offline only.** I measured how well recorded motion survives compression, not whether a robot trained on these tokens grasps better. That's the obvious next experiment.
+- **Commanded moves, not contact.** An "event" is a fast commanded gripper move, not a measured grasp.
+- **Not a strict win over FAST+.** It matches FAST+'s gripper accuracy with fewer tokens, but the arm is less accurate.
+- **Small scope.** There are two simulated tasks on one robot, with 10 test demos each. A small fitted tokenizer also didn't carry over between tasks without refitting.
+- **Known idea.** Giving some channels more precision is a standard trick; the contribution here is the measurement.
+
 ## Run it yourself
 
 ```bash
@@ -150,12 +178,13 @@ It needs no GPU and peaks at about 350 MB of memory. I checked it in a completel
 src/data.py        download, validate and split the data
 src/preprocess.py  normalization and chunking
 src/events.py      fast-gripper-move detector
-src/codecs.py      FAST wrapper, weighting, and the bug fix
+src/codecs.py      FAST wrapper, weighting, and the fit() fix
 src/evaluate.py    metrics and confidence intervals
 src/plots.py       all figures
 scripts/run_all.py runs everything
 scripts/transfer.py the second task
 scripts/make_demo.py the demo video
+scripts/repro_fit_bug.py minimal fit() bug repro
 ```
 
 </details>
